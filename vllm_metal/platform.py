@@ -437,6 +437,13 @@ class MetalPlatform(Platform):
                 )
 
     @classmethod
+    def get_device_communicator_cls(cls) -> str:
+        """NCCL through pynccl for PyTorch-MPS ranks; upstream's default else."""
+        if envs.VLLM_METAL_BACKEND == "mps":
+            return "vllm_metal.distributed.tensor_parallel.MetalNcclCommunicator"
+        return super().get_device_communicator_cls()
+
+    @classmethod
     def get_torch_device(cls, device_id: int = 0) -> torch.device:
         """Get the corresponding PyTorch device.
 
@@ -899,7 +906,10 @@ class MetalPlatform(Platform):
         # guard also rejects PP+TP — which must STAY rejected when TP support
         # lands: PipelineGroup relies on global_rank == pipeline stage index,
         # which only holds while world_size = PP * TP has TP == 1.
-        if parallel_config.tensor_parallel_size > 1:
+        # The PyTorch-MPS backend runs upstream's parallel layers, and its
+        # collectives go through NCCL (vllm_metal.distributed.tensor_parallel),
+        # one rank per process; worker.configure_mps checks the rest.
+        if parallel_config.tensor_parallel_size > 1 and backend != "mps":
             raise NotImplementedError(
                 "Metal/MLX does not support tensor parallelism yet "
                 "(tensor_parallel_size > 1), alone or combined with pipeline "

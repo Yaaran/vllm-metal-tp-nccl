@@ -129,6 +129,13 @@ if TYPE_CHECKING:
     VLLM_METAL_VISIBLE_DEVICES: str | None = None
     VLLM_METAL_RING_BASE_PORT: int = 32323
     VLLM_METAL_KV_COMMIT_PROBE: bool = True
+    VLLM_METAL_TP_GROUPS: str = "mirror"
+    VLLM_METAL_NCCL_BUFFER_MODE: str = "zerocopy"
+    VLLM_METAL_TP_STATS: bool = False
+    VLLM_METAL_TP_PHASES: bool = False
+    VLLM_METAL_TP_FAST_WAIT: bool = True
+    VLLM_METAL_TP_TOKEN_TRACE: str = ""
+    VLLM_METAL_TP_ALLOW_TOP_P: bool = False
 
 environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in PyTorch MPS backend; model capabilities are checked by the worker.
@@ -236,6 +243,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sample, the pool is sized down to what is free. Set to "0" to skip the
     # touch (no sample, no sizing change).
     "VLLM_METAL_KV_COMMIT_PROBE": _bool("VLLM_METAL_KV_COMMIT_PROBE", True),
+    # PyTorch-MPS tensor parallelism: how torch.distributed groups are made.
+    # "mirror" (default) is what a stock CUDA rank does as seen from its
+    # peers: default and device groups on a placeholder for torch's nccl
+    # backend (nothing published), CPU groups on Gloo. "gloo" makes every
+    # group a Gloo group; it only works when all ranks are Macs.
+    "VLLM_METAL_TP_GROUPS": _choice("VLLM_METAL_TP_GROUPS", "mirror", ("mirror", "gloo")),
+    # How NCCL reaches MPS tensors: "zerocopy" (default) hands it the shared
+    # MTLBuffer contents; "copy" stages every buffer through a CPU tensor.
+    "VLLM_METAL_NCCL_BUFFER_MODE": _choice(
+        "VLLM_METAL_NCCL_BUFFER_MODE", "zerocopy", ("zerocopy", "copy")
+    ),
+    # Log per-shape collective counts and time whenever collectives pause.
+    "VLLM_METAL_TP_STATS": _bool("VLLM_METAL_TP_STATS", False),
+    # With VLLM_METAL_TP_STATS: also log where each collective's time goes.
+    "VLLM_METAL_TP_PHASES": _bool("VLLM_METAL_TP_PHASES", False),
+    # Tensor parallel: wait for the GPU by spinning on a marker kernel and keep the GPU
+    # awake between collectives (0 = torch.mps.synchronize before every collective).
+    "VLLM_METAL_TP_FAST_WAIT": _bool("VLLM_METAL_TP_FAST_WAIT", True),
+    # Silence the top-p warning of tensor-parallel groups (all-Metal groups only).
+    "VLLM_METAL_TP_ALLOW_TOP_P": _bool("VLLM_METAL_TP_ALLOW_TOP_P", False),
+    # Debug: append this rank's sampled token ids, one step per line, to a file
+    # (compare with the ids the API returned to prove the ranks stay in step).
+    "VLLM_METAL_TP_TOKEN_TRACE": lambda: os.environ.get(
+        "VLLM_METAL_TP_TOKEN_TRACE", ""
+    ),
 }
 
 

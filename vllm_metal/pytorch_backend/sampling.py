@@ -18,11 +18,27 @@
 from functools import cache
 
 import torch
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
 from vllm_metal import envs
 from vllm_metal.metal.build import prepare_metallib
+from vllm_metal.pytorch_backend import cuda_parity
+
+logger = init_logger(__name__)
+
+# In a tensor-parallel group every rank samples for itself and feeds its own
+# token to its shard of the embedding, so a Metal rank next to CUDA ranks must
+# reproduce the Triton kernels' results exactly, not merely their distribution.
+# Set by the worker when tensor_parallel_size > 1.
+_cuda_parity = False
+
+
+def set_cuda_parity(enabled: bool) -> None:
+    global _cuda_parity
+    _cuda_parity = enabled
+
 
 # Upstream's vocabulary block; the shader reduces one block per threadgroup.
 _BLOCK_SIZE = 1024
@@ -75,6 +91,28 @@ def apply_top_k_top_p(
         logits = logits.contiguous()
 
     _, kernel, unused_k, unused_p = _sampling_filter_kernel()
+    if _cuda_parity:
+        if cuda_parity.available():
+            # Bit-exact replay of the kernel the CUDA ranks run (see cuda_parity.py).
+            left = cuda_parity.replay(logits, k, p)
+            if left is None:
+                return logits
+            # Top-p-only rows at batch <= 64: CUDA ranks use the split pipeline, which is
+            # not replayed; the shader's top-p is close but not identical.
+            _warn_top_p_in_tensor_parallel()
+            p = torch.where(
+                torch.from_numpy(left).to(logits.device), p, torch.ones_like(p)
+            )
+            k = None
+        else:
+            if p is not None:
+                _warn_top_p_in_tensor_parallel()
+            if k is not None:
+                _exact_top_k(logits, k)
+                if p is None:
+                    return logits
+                # Top-p runs in the shader on what top-k left (see _exact_top_k).
+                k = None
     if k is not None:
         if k.ndim != 1 or k.shape[0] != batch_size:
             raise ValueError(
@@ -107,6 +145,58 @@ def apply_top_k_top_p(
     return logits
 
 
+_top_p_warnings = 0
+
+
+def _warn_top_p_in_tensor_parallel() -> None:
+    """Say loudly that this step's top-p is not guaranteed to match the CUDA ranks.
+
+    Reached for top-p-only rows (no active top-k) at batch <= 64, which CUDA ranks send
+    through upstream's split top-p pipeline, and for any top-p when the replay library of
+    cuda_parity.py is missing. Top-k + top-p, top-k, min-p, temperature and penalties are
+    exact with the replay.
+    """
+    global _top_p_warnings
+    _top_p_warnings += 1
+    if envs.VLLM_METAL_TP_ALLOW_TOP_P or (
+        _top_p_warnings > 3 and _top_p_warnings % 1000
+    ):
+        return
+    logger.warning(
+        "TENSOR PARALLEL + TOP-P WITHOUT TOP-K: this Metal rank and the CUDA ranks can "
+        "keep different candidate sets for this request, so the ranks may sample "
+        "different tokens and silently corrupt it. Send top_k > 0 together with "
+        "top_p (exact), or top_p=1, and start every rank with --generation-config "
+        "vllm if the model's defaults would add a bare top_p. Set "
+        "VLLM_METAL_TP_ALLOW_TOP_P=1 in an all-Metal group. "
+        "(%d sampling steps affected so far)",
+        _top_p_warnings,
+    )
+
+
+def _exact_top_k(logits: torch.Tensor, k: torch.Tensor) -> None:
+    """Keep exactly k tokens per row, as upstream's Triton top-k does.
+
+    The shared shader keeps every token tied with the k-th value; the Triton
+    kernel keeps k, preferring the lowest token IDs among the tied (measured
+    on CUDA). Logits arrive as bf16 values, so such ties are common.
+
+    Top-p is left to the shader; see _warn_top_p_in_tensor_parallel for why it
+    cannot be exact.
+    """
+    vocab_size = logits.shape[1]
+    k = k.to(device=logits.device, dtype=torch.long).clamp(1, vocab_size)
+    active = k < vocab_size
+    count = torch.where(active, k, 1)
+    max_k = max((v for v in k.tolist() if v < vocab_size), default=1)  # host sync
+    cut = logits.topk(max_k, dim=1).values.gather(1, (count - 1)[:, None])
+    above = logits > cut
+    tied = logits == cut
+    room = count[:, None] - above.sum(1, keepdim=True)
+    keep = above | (tied & (tied.to(torch.int32).cumsum(1) <= room))
+    logits.masked_fill_(active[:, None] & ~keep, -float("inf"))
+
+
 # Upstream's logprob kernel streams each row. The MPS scorer materializes fp32
 # rows, so it works in chunks of at most this many elements (32 MiB as fp32).
 _MAX_LOGPROB_CHUNK_ELEMENTS = 1 << 23
@@ -122,6 +212,12 @@ def _gumbel_kernel():
 
 def temperature(logits, stride, mapping, values, vocab_size, BLOCK_SIZE):
     temp = values[mapping.long(), None]
+    if _cuda_parity:
+        # Triton compiles ``logits / temperature`` to a multiplication by the
+        # fp32 reciprocal (measured on CUDA: equal to x * (1 / t) in every
+        # element, 1 ulp off IEEE division in about 12% of them).
+        logits.mul_(torch.where(temp == 0, 1, 1 / temp))
+        return
     logits.div_(torch.where(temp == 0, 1, temp))
 
 

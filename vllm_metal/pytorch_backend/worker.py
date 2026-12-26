@@ -2,10 +2,13 @@
 """Opt-in vLLM worker for the MPS proof of concept."""
 
 import os
+import time
 
 import torch
+from vllm.config import set_current_vllm_config
 from vllm.config.utils import getattr_iter
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.worker.worker_base import CompilationTimes
 from vllm.v1.worker.workspace import init_workspace_manager
 
 from vllm_metal.pytorch_backend.attention import MPSAttentionBackend
@@ -50,7 +53,11 @@ def configure_mps(config, *, omni=False):
         or model.quantization is not None
         or (model.runner_type != "generate" and not omni)
         or model.dtype not in (torch.float16, torch.bfloat16)
-        or config.parallel_config.world_size != 1
+        # Tensor parallelism: one rank per process, collectives over NCCL
+        # (vllm_metal.distributed.tensor_parallel).
+        or config.parallel_config.pipeline_parallel_size != 1
+        or config.parallel_config.prefill_context_parallel_size != 1
+        or config.parallel_config.enable_expert_parallel
         or config.parallel_config.data_parallel_size != 1
         or config.lora_config is not None
         or config.kv_transfer_config is not None
@@ -60,7 +67,14 @@ def configure_mps(config, *, omni=False):
             "Experimental MPS requires an unquantized autoregressive "
             "decoder or encoder-decoder model with a supported attention head "
             "size, optional ShortConv or Gated DeltaNet state, fp16/bf16, "
-            "one GPU, and no LoRA/KV transfer."
+            "no pipeline/data/expert parallelism, and no LoRA/KV transfer."
+        )
+    if config.parallel_config.tensor_parallel_size > 1 and (
+        config.speculative_config is not None or model.has_inner_state or omni
+    ):
+        raise NotImplementedError(
+            "Experimental MPS tensor parallelism supports dense autoregressive "
+            "decoders without speculation or recurrent state."
         )
     spec = config.speculative_config
     if spec is not None and (
@@ -89,6 +103,52 @@ def configure_mps(config, *, omni=False):
     model.enforce_eager = True
 
 
+def init_tensor_parallel_environment(
+    vllm_config, rank, distributed_init_method, local_rank
+):
+    """What upstream's GPU worker does for a CUDA rank, with torch's ``nccl``
+    backend replaced by a placeholder that is just as silent on the store."""
+    from datetime import timedelta
+
+    from vllm.distributed import (
+        ensure_model_parallel_initialized,
+        init_distributed_environment,
+    )
+    from vllm.distributed.parallel_state import set_custom_all_reduce
+
+    from vllm_metal import envs
+    from vllm_metal.distributed.tensor_parallel import register_placeholder_backend
+
+    parallel_config = vllm_config.parallel_config
+    set_custom_all_reduce(False)
+    # Every rank samples for itself; match the CUDA kernels' exact results.
+    from vllm_metal.pytorch_backend import sampling
+
+    sampling.set_cuda_parity(True)
+    backend = (
+        register_placeholder_backend()
+        if envs.VLLM_METAL_TP_GROUPS == "mirror"
+        else "gloo"
+    )
+    timeout = None
+    if parallel_config.distributed_timeout_seconds is not None:
+        timeout = timedelta(seconds=parallel_config.distributed_timeout_seconds)
+    init_distributed_environment(
+        parallel_config.world_size,
+        rank,
+        distributed_init_method or "env://",
+        local_rank,
+        backend,
+        timeout,
+    )
+    ensure_model_parallel_initialized(
+        parallel_config.tensor_parallel_size,
+        parallel_config.pipeline_parallel_size,
+        parallel_config.prefill_context_parallel_size,
+        parallel_config.decode_context_parallel_size,
+    )
+
+
 class MPSWorker(MetalWorker):
     model_runner_cls = MPSModelRunner
     is_omni = False
@@ -110,18 +170,32 @@ class MPSWorker(MetalWorker):
                 self.cache_config.resolved_gpu_memory_utilization
             )
         self.device = torch.device("mps:0")
-        init_worker_distributed_environment(
-            self.vllm_config,
-            self.rank,
-            self.distributed_init_method,
-            self.local_rank,
-        )
+        if self.parallel_config.tensor_parallel_size > 1:
+            init_tensor_parallel_environment(
+                self.vllm_config,
+                self.rank,
+                self.distributed_init_method,
+                self.local_rank,
+            )
+        else:
+            init_worker_distributed_environment(
+                self.vllm_config,
+                self.rank,
+                self.distributed_init_method,
+                self.local_rank,
+            )
         set_random_seed(self.model_config.seed)
         # MoE layers take their scratch buffers from upstream's workspace manager.
         init_workspace_manager(self.device)
         self.model_runner = self.model_runner_cls(self.vllm_config)
 
     def determine_available_memory(self):
+        if self.parallel_config.tensor_parallel_size > 1:
+            # A CUDA rank profiles a full batch here (GPUWorker does so on
+            # both of its paths); the forward's all-reduces and the sampler
+            # pass's all-gather are collectives every rank must issue.
+            with set_current_vllm_config(self.vllm_config):
+                self.model_runner.profile_run()
         torch.mps.synchronize()
         torch.mps.empty_cache()
         # Upstream backs all KV layers with one MPS buffer. PyTorch requires
@@ -168,6 +242,32 @@ class MPSWorker(MetalWorker):
                 "MPS model and activation allowance exceed the memory budget"
             )
         return min(available, max_buffer)
+
+    def compile_or_warm_up_model(self):
+        if self.parallel_config.tensor_parallel_size == 1:
+            return super().compile_or_warm_up_model()
+        # The collectives of GPUWorker's eager warm-up: one forward at the
+        # largest request count, then the sampler on its hidden states.
+        start = time.perf_counter()
+        with set_current_vllm_config(self.vllm_config):
+            max_num_reqs = min(
+                self.scheduler_config.max_num_seqs,
+                self.scheduler_config.max_num_batched_tokens,
+            )
+            _, sample_hidden_states = self.model_runner._dummy_run(
+                num_tokens=max_num_reqs, skip_eplb=True
+            )
+            self.model_runner._dummy_sampler_run(hidden_states=sample_hidden_states)
+            del sample_hidden_states
+        torch.mps.synchronize()
+        from vllm_metal import envs as metal_envs
+
+        if trace_path := metal_envs.VLLM_METAL_TP_TOKEN_TRACE:
+            from vllm_metal.distributed.tensor_parallel import install_token_trace
+
+            install_token_trace(self.model_runner.sampler, trace_path)
+        set_random_seed(self.model_config.seed)
+        return CompilationTimes(language_model=time.perf_counter() - start, encoder=0.0)
 
     def synchronize_device(self):
         torch.mps.synchronize()

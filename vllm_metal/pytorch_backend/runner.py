@@ -3,9 +3,12 @@
 
 import torch
 from vllm.config import set_current_vllm_config
+from vllm.logger import init_logger
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from vllm_metal.pytorch_backend.bindings import install
+
+logger = init_logger(__name__)
 
 
 class MPSKVBlockZeroer:
@@ -43,6 +46,20 @@ class MPSModelRunner(GPUModelRunner):
             self.kv_caches, kv_cache_config.num_blocks
         )
 
+    def _dummy_sampler_run(self, hidden_states):
+        # Upstream's second pass (SamplingParams.for_sampler_warmup) runs
+        # Triton kernels with no Metal counterpart. The pass kept here has the
+        # run's only collective: the all-gather inside compute_logits.
+        if self.model_state.dummy_sampler_run(self.sampler, hidden_states):
+            return
+        from vllm.v1.worker.gpu.input_batch import InputBatch
+
+        num_reqs = hidden_states.shape[0]
+        logits = self.model.compute_logits(hidden_states)
+        self.sampler(
+            logits, InputBatch.make_dummy(num_reqs, num_reqs, self.input_buffers)
+        )
+
     def warm_up(self):
         with set_current_vllm_config(self.vllm_config):
             self._dummy_run(min(16, self.max_num_tokens))
@@ -56,6 +73,33 @@ class MPSModelRunner(GPUModelRunner):
                 )
         finally:
             self.kv_connector.set_disabled(False)
+
+    def get_kv_cache_layer_configs(self):
+        configs = super().get_kv_cache_layer_configs()
+        if self.parallel_config.tensor_parallel_size == 1:
+            return configs
+        # The engine core requires every TP rank to report an equal config per
+        # layer. This backend lists fixed kernel block sizes, which upstream
+        # records as ``block_stride_alignment=MultipleOf(max)``; CUDA backends
+        # (``[MultipleOf(16)]``) leave it None. Where it is a no-op (the block
+        # is one kernel block), drop it so a mixed Metal/CUDA group agrees.
+        from dataclasses import replace
+
+        from vllm.v1.attention.backend import MultipleOf
+
+        for name, config in configs.items():
+            spec = config.spec
+            if (
+                isinstance(getattr(spec, "block_stride_alignment", None), MultipleOf)
+                and spec.get_block_stride_alignment() == 1
+            ):
+                configs[name] = replace(
+                    config, spec=replace(spec, block_stride_alignment=None)
+                )
+        if configs:
+            name, config = next(iter(configs.items()))
+            logger.info("TP KV cache layer config (%s): %r", name, config)
+        return configs
 
     def get_cache_block_size_bytes(self):
         return sum(

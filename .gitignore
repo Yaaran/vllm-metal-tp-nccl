@@ -158,3 +158,12 @@ vllm_metal/pytorch_backend/*.sha256
 *.bin
 *.safetensors
 *.gguf
+
+# NCCL tensor-parallel work: build products and machine-derived data are not committed.
+# libgbmath.dylib / libmetalwait.dylib are built from the .c / .m sources next to them;
+# mufu.npz / sqrt.npz are tables read from a GB10 (mufu_harvest.py / sqrt_harvest.py re-create them);
+# nv_host.ll is logf extracted from the CUDA toolkit's libdevice.10.bc (NVIDIA's file, not ours to ship).
+vllm_metal/cuda_parity/*.dylib
+vllm_metal/cuda_parity/*.npz
+vllm_metal/cuda_parity/nv_host.ll
+vllm_metal/metal_wait/*.dylib
