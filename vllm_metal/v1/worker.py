@@ -51,6 +51,7 @@ from vllm_metal.v1.cache_policy import (
     ResidencySetSizePlan,
     WorkerCachePlanner,
     uses_metal_offloading,
+    uses_tensor_dict_kv_connector,
 )
 
 if TYPE_CHECKING:
@@ -265,7 +266,10 @@ class MetalWorker(WorkerBase):
                 rs_size / 1e9,
             )
 
-        if not uses_metal_offloading(self.vllm_config):
+        if not (
+            uses_metal_offloading(self.vllm_config)
+            or uses_tensor_dict_kv_connector(self.vllm_config)
+        ):
             self.model_runner.initialize_kv_cache(kv_cache_config)
             return
 

@@ -78,7 +78,10 @@ from vllm_metal.metal import get_ops
 from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.multimodal import merge_multimodal_embeddings
 from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec
-from vllm_metal.v1.cache_policy import ModelCachePolicy
+from vllm_metal.v1.cache_policy import (
+    ModelCachePolicy,
+    uses_tensor_dict_kv_connector,
+)
 from vllm_metal.v1.decode_pipeline import (
     PENDING_TOKEN_PLACEHOLDER,
     DecodePipeline,
@@ -175,6 +178,40 @@ def _build_kv_connector_driver(
     if "kv_cache_config" not in inspect.signature(ActiveKVConnector).parameters:
         return ActiveKVConnector(vllm_config, kv_caches)
     return ActiveKVConnector(vllm_config, kv_cache_config, kv_caches, None)  # type: ignore[call-arg]
+
+
+class _HostTensorKVConnector:
+    """Driver for a connector that touches the KV host memory outside MLX.
+
+    MLX writes KV pages lazily. Pending page writes are evaluated before the
+    connector loads into the tensors (a late write would overwrite the load)
+    and before it reads them for a store. MLX page views alias the same host
+    memory, so loaded bytes need no copy.
+    """
+
+    def __init__(self, driver: ActiveKVConnector, storage: Any) -> None:
+        self._driver = driver
+        self._storage = storage
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._driver, name)
+
+    def _flush_pages(self) -> None:
+        if not self._storage.released:
+            mx.eval(*self._storage.pages)
+            mx.synchronize()
+
+    def pre_forward(self, scheduler_output: SchedulerOutput, *args: Any) -> None:
+        self._flush_pages()
+        self._driver.pre_forward(scheduler_output, *args)
+
+    def finish_forward(self) -> None:
+        self._flush_pages()
+        self._driver.finish_forward()
+
+    def no_forward(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput:
+        self._flush_pages()
+        return self._driver.no_forward(scheduler_output)
 
 
 def _handle_kv_connector_preemptions(
@@ -1052,6 +1089,16 @@ class MetalModelRunner:
             )
         # MRv2's driver registers the caches it is given. The Metal connector
         # takes KVCacheStorage where upstream annotates a torch tensor dict.
+        if uses_tensor_dict_kv_connector(self.vllm_config):
+            # An external connector (LMCache) reads and writes the torch
+            # tensors of vLLM's allocation directly, on the host.
+            self._kv_connector_driver = _HostTensorKVConnector(
+                _build_kv_connector_driver(
+                    self.vllm_config, storage.config, storage.tensors
+                ),
+                storage,
+            )
+            return
         self._kv_connector_driver = _build_kv_connector_driver(
             self.vllm_config, storage.config, storage
         )

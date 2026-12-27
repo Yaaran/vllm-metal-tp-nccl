@@ -220,6 +220,21 @@ def uses_metal_offloading(vllm_config: VllmConfig) -> bool:
     )
 
 
+# Connectors of other packages that read and write vLLM's per-layer torch
+# tensors (``KVCacheStorage.tensors``, host memory on Metal) themselves.
+# Explicit list: each one must be checked against Metal's page layout.
+_TENSOR_DICT_KV_CONNECTORS = frozenset({"LMCacheMPConnector"})
+
+
+def uses_tensor_dict_kv_connector(vllm_config: VllmConfig) -> bool:
+    """True for a supported external connector that takes the torch KV tensors."""
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    return (
+        kv_transfer_config is not None
+        and kv_transfer_config.kv_connector in _TENSOR_DICT_KV_CONNECTORS
+    )
+
+
 @dataclass(frozen=True)
 class _PagedAttentionPlan:
     fraction: float
