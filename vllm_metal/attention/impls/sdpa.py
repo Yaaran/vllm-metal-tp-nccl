@@ -999,7 +999,7 @@ def sdpa_forward(
             )
 
         plan = None
-        has_prefill = q_3d.shape[0] > len(ctx.context_lens)
+        has_prefill = q_3d.shape[0] > len(ctx.context_lens) and ctx.verify_window_q == 1
         reason = unsupported_reason(
             dtype=q_3d.dtype,
             head_dim=q_3d.shape[2],
@@ -1011,7 +1011,6 @@ def sdpa_forward(
             logger.info_once("Metal: TurboQuant prefill stays compressed: %s.", reason)
         if (
             has_prefill
-            and ctx.verify_window_q == 1
             and sinks is None
             and mm_prefix_ranges is None
             and not recompute_after_kernel
@@ -1032,9 +1031,8 @@ def sdpa_forward(
                 value_bits=kv_cache.v_bits,
             )
 
-        if plan is None and not has_prefill:
-            # A whole decode batch carries the same routing metadata as the
-            # ordinary cache path, so native code can size compact scratch.
+        if not has_prefill:
+            # Decode and verification use per-row lengths for compact scratch.
             out = quantized_attention(
                 q_3d,
                 meta,

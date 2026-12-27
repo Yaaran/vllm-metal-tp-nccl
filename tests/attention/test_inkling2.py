@@ -112,7 +112,6 @@ def run_paged(
     requests,
     *,
     decode_count: int = 0,
-    merge_verify_windows: bool = False,
 ):
     """Requests are (tokens, absolute offset, physical block base)."""
     decode = []
@@ -128,7 +127,7 @@ def run_paged(
         else:
             prefill.append((tables, len(ids), offset))
         tokens.extend(ids)
-    prepare_grouped(decode, prefill, sizes, merge_verify_windows=merge_verify_windows)
+    prepare_grouped(decode, prefill, sizes)
     try:
         logits = model(mx.array([tokens])).logits
         outputs = [logits]
@@ -288,18 +287,13 @@ def test_only_supported_experts_group_packed_verification_rows(models, monkeypat
 
     monkeypatch.setattr(grouped_experts, "grouped_expert_projections", record)
     run_paged(model, runtime, [([1, 2], 0, 1)])
-    actual = run_paged(
-        model, runtime, [([3, 4], 2, 1)], decode_count=1, merge_verify_windows=True
-    )
+    actual = run_paged(model, runtime, [([3, 4], 2, 1)], decode_count=1)
     _assert_logits_close(actual, expected[:, 2:])
     assert calls == [(True, (1, 2))]
 
 
-@pytest.mark.parametrize("merge_verify_windows", [False, True])
-def test_multi_token_speculative_verify_and_partial_acceptance(
-    models, merge_verify_windows
-):
-    """Merged and expanded verify windows convolve per request and overwrite rejected slots."""
+def test_multi_token_speculative_verify_and_partial_acceptance(models):
+    """Verify windows convolve per request and overwrite rejected slots."""
     reference, paged, runtime = models
     prefixes = [[1, 2, 3, 4, 5], [8, 9]]
     run_paged(paged, runtime, [(prefixes[0], 0, 1), (prefixes[1], 0, 40)])
@@ -310,7 +304,6 @@ def test_multi_token_speculative_verify_and_partial_acceptance(
         runtime,
         [(verify_step_1[0], 5, 1), (verify_step_1[1], 2, 40)],
         decode_count=2,
-        merge_verify_windows=merge_verify_windows,
     )
     expected_1 = [
         reference(mx.array([prefix + window]), cache=reference.make_cache()).logits[
@@ -334,7 +327,6 @@ def test_multi_token_speculative_verify_and_partial_acceptance(
             (fresh_prefill, 0, 80),
         ],
         decode_count=2,
-        merge_verify_windows=merge_verify_windows,
     )
     expected_2 = [
         reference(
