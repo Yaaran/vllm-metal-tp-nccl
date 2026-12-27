@@ -66,6 +66,9 @@ class PagedAttentionContext:
     # Cumulative sequence length array: [0, len0, len0+len1, ...]
     # (length = num_requests + 1).
     cu_seqlens: list[int] | None = None
+    # First group-0 block id of every prefill request whose chunk this step is
+    # not its last: none of its logits rows is sampled.
+    intermediate_first_blocks: frozenset[int] = frozenset()
     # State slot mappings — exactly one of the two is set for hybrid
     # models (both None for non-hybrid).  Without prefix caching the
     # state manager sets ``state_slot_mapping`` (request batch position →

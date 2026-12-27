@@ -378,6 +378,18 @@ class ModelLifecycle:
             getattr(model_config, "hf_config", None), is_multimodal=is_vlm
         )
         use_mlx_vlm = provider == "mlx-vlm"
+        from vllm_metal.native_models import deepseek_v41 as native_dsv41
+
+        if gguf_source is None and native_dsv41.is_native_checkpoint(model_name):
+            start_time = time.time()
+            model = native_dsv41.load(model_name)
+            self._resolved_model_path = model_name
+            logger.info(
+                "DeepSeek V4.1 (native cache) loaded in %.2fs: %s",
+                time.time() - start_time,
+                model_name,
+            )
+            return model
         if not is_vlm and target_dtype is None:
             target_dtype = TORCH_TO_MLX_DTYPE[model_config.dtype]
 

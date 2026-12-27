@@ -1644,6 +1644,13 @@ class MetalModelRunner:
                 needs_prompt_logprob_rows or self._lora.step_uses_adapter
             ),
         )
+        step_ctx = get_context()
+        if step_ctx is not None:
+            step_ctx.intermediate_first_blocks = frozenset(
+                int(pr.block_ids[0][0])
+                for pr in prefill_reqs
+                if pr.prompt_len is None and pr.block_ids and pr.block_ids[0]
+            )
         try:
             ctx = get_context()
             runtime = self._paged_attention_runtime
